@@ -1,16 +1,43 @@
-import { hash, lerp } from "../math";
-import { KIND_COLOR } from "../theme";
+import { clamp, lerp } from "../math";
+import { KIND_COLOR, KIND_ORDER } from "../theme";
 import type { DrumKind, Hit } from "../types";
 
 export const VIEW_W = 540;
 export const VIEW_H = 960;
 
-const COURIER_X = 270;
-const COURIER_Y = 748;
-
 interface RenderOptions {
   showHud: boolean;
   duration: number;
+}
+
+const ROAD_L = 86;
+const ROAD_R = 454;
+const LANE_COUNT = 4;
+const LANE_W = (ROAD_R - ROAD_L) / LANE_COUNT;
+const PLAYER_Y = 700;
+const BASE_SPEED = 340;
+const BOOST_LANE = 1;
+const SLIDE = 300;
+const CLEAR = 78;
+const STEER_SPEED = 640;
+
+interface Marker {
+  hit: Hit;
+  road: number;
+  laneA: number;
+  laneB: number;
+}
+
+let steerX = (ROAD_L + ROAD_R) / 2;
+let seenTime = -1;
+let roster = "";
+let shakeAmp = 0;
+let lift = 0;
+const collected = new Set<string>();
+const takenAt = new Map<string, number>();
+
+function laneCenter(lane: number): number {
+  return ROAD_L + (lane + 0.5) * LANE_W;
 }
 
 function hexAlpha(hex: string, alpha: number): string {
@@ -21,346 +48,590 @@ function hexAlpha(hex: string, alpha: number): string {
   return `rgba(${r}, ${g}, ${b}, ${alpha})`;
 }
 
-function lowerBound(hits: Hit[], time: number): number {
-  let lo = 0;
-  let hi = hits.length;
-  while (lo < hi) {
-    const mid = (lo + hi) >> 1;
-    if (hits[mid].time < time) lo = mid + 1;
-    else hi = mid;
-  }
-  return lo;
-}
-
-function leadFor(kind: DrumKind): number {
-  if (kind === "hat") return 0.26;
-  if (kind === "snare") return 0.4;
-  return 0.5;
-}
-
-function laneFor(hit: Hit): number {
-  const spread = hit.kind === "kick" || hit.kind === "eightoh" ? 0.42 : 1;
-  const sign = hit.kind === "snare" ? 2.4 : hit.kind === "hat" ? 5.1 : 1.3;
-  return (hash(hit.time * 10 + sign) * 2 - 1) * spread;
-}
-
-function courierY(time: number): number {
-  return COURIER_Y + Math.sin(time * 2.4) * 7;
-}
-
-function approachOf(hit: Hit, time: number): { x: number; y: number; scale: number; p: number } | null {
-  const lead = leadFor(hit.kind);
-  const spawn = hit.time - lead;
-  if (time < spawn || time > hit.time + 0.62) return null;
-  const p = Math.max(0, Math.min(1, (time - spawn) / lead));
-  const along = Math.pow(p, 0.82);
-  const y = lerp(360, courierY(hit.time) - 36, along);
-  const x = lerp(COURIER_X, COURIER_X + laneFor(hit) * 168, along);
-  const scale = lerp(hit.kind === "hat" ? 0.28 : 0.2, hit.kind === "hat" ? 0.62 : 1, along);
-  return { x, y, scale, p };
-}
-
-function drawBackground(ctx: CanvasRenderingContext2D, time: number): void {
-  const sky = ctx.createLinearGradient(0, 0, 0, VIEW_H);
-  sky.addColorStop(0, "#161226");
-  sky.addColorStop(0.42, "#0d0b16");
-  sky.addColorStop(1, "#07060c");
-  ctx.fillStyle = sky;
-  ctx.fillRect(0, 0, VIEW_W, VIEW_H);
-
-  const glow = ctx.createRadialGradient(COURIER_X, 430, 10, COURIER_X, 430, 240);
-  glow.addColorStop(0, "rgba(143, 134, 232, 0.22)");
-  glow.addColorStop(1, "rgba(143, 134, 232, 0)");
-  ctx.fillStyle = glow;
-  ctx.fillRect(0, 180, VIEW_W, 420);
-
-  ctx.fillStyle = "#f3f0ff";
-  for (let i = 0; i < 40; i++) {
-    const x = hash(i * 4.1) * VIEW_W;
-    const y = hash(i * 8.2) * 340;
-    const twinkle = 0.25 + 0.75 * (0.5 + 0.5 * Math.sin(time * 1.7 + i));
-    ctx.globalAlpha = twinkle * 0.55;
-    ctx.fillRect(x, y, i % 5 === 0 ? 2 : 1.2, i % 5 === 0 ? 2 : 1.2);
-  }
-  ctx.globalAlpha = 1;
-
-  const horizon = 430;
-  const shift = (time * 0.42) % 1;
-  ctx.lineWidth = 1.25;
-  for (let i = 0; i < 9; i++) {
-    const z = (i / 9 + shift) % 1;
-    const y = horizon + Math.pow(z, 1.35) * (VIEW_H - horizon);
-    const half = 24 + Math.pow(z, 1.12) * 250;
-    ctx.strokeStyle = `rgba(236, 234, 246, ${0.035 + z * 0.09})`;
-    ctx.beginPath();
-    ctx.moveTo(COURIER_X - half, y);
-    ctx.lineTo(COURIER_X + half, y);
-    ctx.stroke();
-  }
-  for (const lane of [-1, -0.5, 0, 0.5, 1]) {
-    const z0 = 0.02;
-    const y0 = horizon + Math.pow(z0, 1.35) * (VIEW_H - horizon);
-    const y1 = VIEW_H;
-    const x0 = COURIER_X + lane * (24 + Math.pow(z0, 1.12) * 250);
-    const x1 = COURIER_X + lane * (24 + 250);
-    ctx.strokeStyle = "rgba(236, 234, 246, 0.06)";
-    ctx.beginPath();
-    ctx.moveTo(x0, y0);
-    ctx.lineTo(x1, y1);
-    ctx.stroke();
-  }
-}
-
-function drawPolygon(ctx: CanvasRenderingContext2D, sides: number, radius: number, rotation: number): void {
-  ctx.beginPath();
-  for (let i = 0; i < sides; i++) {
-    const angle = rotation + (i / sides) * Math.PI * 2;
-    const x = Math.cos(angle) * radius;
-    const y = Math.sin(angle) * radius;
-    if (i === 0) ctx.moveTo(x, y);
-    else ctx.lineTo(x, y);
-  }
-  ctx.closePath();
-}
-
-function drawShard(ctx: CanvasRenderingContext2D, hit: Hit, x: number, y: number, scale: number, time: number): void {
-  const color = KIND_COLOR[hit.kind];
-  ctx.save();
-  ctx.translate(x, y);
-  ctx.rotate(time * (hit.kind === "hat" ? 2.4 : 0.8) + hit.time);
-  ctx.scale(scale, scale);
-  ctx.fillStyle = hexAlpha(color, 0.16);
-  ctx.strokeStyle = color;
-  ctx.lineWidth = hit.kind === "hat" ? 2.4 : 3;
-  if (hit.kind === "kick") drawPolygon(ctx, 6, 26, 0);
-  else if (hit.kind === "eightoh") drawPolygon(ctx, 8, 30, Math.PI / 8);
-  else if (hit.kind === "snare") drawPolygon(ctx, 4, 24, Math.PI / 4);
-  else drawPolygon(ctx, 3, 16, -Math.PI / 2);
-  ctx.fill();
-  ctx.stroke();
-  ctx.restore();
-}
-
-function drawBolt(
-  ctx: CanvasRenderingContext2D,
-  fromX: number,
-  fromY: number,
-  toX: number,
-  toY: number,
-  color: string,
-  width: number,
-  alpha: number,
-): void {
-  ctx.save();
-  ctx.globalAlpha = alpha;
-  ctx.strokeStyle = color;
-  ctx.lineWidth = width;
-  ctx.lineCap = "round";
-  ctx.beginPath();
-  ctx.moveTo(fromX, fromY);
-  ctx.lineTo(toX, toY);
-  ctx.stroke();
-  ctx.restore();
-}
-
-function drawBurst(ctx: CanvasRenderingContext2D, hit: Hit, x: number, y: number, age: number): void {
-  const color = KIND_COLOR[hit.kind];
-  const life = hit.kind === "eightoh" ? 0.58 : 0.36;
-  if (age < 0 || age > life) return;
-  const t = age / life;
-  const count = hit.kind === "hat" ? 6 : 11;
-  ctx.save();
-  for (let i = 0; i < count; i++) {
-    const angle = hash(hit.time * 100 + i * 17) * Math.PI * 2;
-    const speed = 36 + hash(hit.time * 40 + i * 9) * (hit.kind === "kick" ? 150 : 90);
-    const dist = speed * t;
-    ctx.globalAlpha = 1 - t;
-    ctx.fillStyle = color;
-    const size = hit.kind === "hat" ? 2.2 : 3.4;
-    ctx.fillRect(x + Math.cos(angle) * dist - size / 2, y + Math.sin(angle) * dist - size / 2, size, size);
-  }
-  if (hit.kind === "kick" || hit.kind === "eightoh") {
-    ctx.globalAlpha = (1 - t) * 0.9;
-    ctx.strokeStyle = color;
-    ctx.lineWidth = hit.kind === "eightoh" ? 4 : 2.5;
-    ctx.beginPath();
-    ctx.arc(x, y, 16 + age * (hit.kind === "eightoh" ? 210 : 120), 0, Math.PI * 2);
-    ctx.stroke();
-  }
-  if (hit.kind === "snare") {
-    ctx.globalAlpha = 1 - t;
-    ctx.strokeStyle = color;
-    ctx.lineWidth = 3;
-    const reach = 18 + age * 120;
-    ctx.beginPath();
-    ctx.moveTo(x - reach, y - reach * 0.35);
-    ctx.lineTo(x + reach, y + reach * 0.35);
-    ctx.moveTo(x - reach, y + reach * 0.35);
-    ctx.lineTo(x + reach, y - reach * 0.35);
-    ctx.stroke();
-  }
-  ctx.restore();
-}
-
-function drawCourier(
-  ctx: CanvasRenderingContext2D,
-  time: number,
-  flashColor: string,
-  flash: number,
-  snare: number,
-): void {
-  const y = courierY(time);
-  ctx.save();
-  ctx.translate(COURIER_X, y);
-  ctx.rotate(Math.sin(time * 1.3) * 0.06 + snare * 0.08);
-
-  const trail = ctx.createLinearGradient(0, 8, 0, 86);
-  trail.addColorStop(0, hexAlpha(flashColor, 0.55));
-  trail.addColorStop(1, hexAlpha(flashColor, 0));
-  ctx.fillStyle = trail;
-  ctx.beginPath();
-  ctx.moveTo(-8, 10);
-  ctx.lineTo(0, 84);
-  ctx.lineTo(8, 10);
-  ctx.fill();
-
-  for (let i = 0; i < 4; i++) {
-    const phase = (time * 2.8 + i * 0.2) % 1;
-    ctx.globalAlpha = 1 - phase;
-    ctx.fillStyle = flashColor;
-    ctx.fillRect(-1.6, 18 + phase * 62, 3.2, 7);
-  }
-  ctx.globalAlpha = 1;
-
-  if (snare > 0.05) {
-    ctx.strokeStyle = KIND_COLOR.snare;
-    ctx.globalAlpha = snare;
-    ctx.lineWidth = 3;
-    ctx.beginPath();
-    ctx.moveTo(-18, 0);
-    ctx.lineTo(-52 - snare * 20, -8);
-    ctx.moveTo(18, 0);
-    ctx.lineTo(52 + snare * 20, -8);
-    ctx.stroke();
-    ctx.globalAlpha = 1;
-  }
-
-  ctx.beginPath();
-  ctx.moveTo(0, -36);
-  ctx.lineTo(24, 2);
-  ctx.lineTo(0, 24);
-  ctx.lineTo(-24, 2);
-  ctx.closePath();
-  ctx.fillStyle = "#f4f1ff";
-  ctx.fill();
-  ctx.lineWidth = 2;
-  ctx.strokeStyle = flash > 0.15 ? flashColor : "#8f86e8";
-  ctx.stroke();
-
-  ctx.beginPath();
-  ctx.moveTo(0, -16);
-  ctx.lineTo(9, 2);
-  ctx.lineTo(0, 12);
-  ctx.lineTo(-9, 2);
-  ctx.closePath();
-  ctx.fillStyle = "#1a1730";
-  ctx.fill();
-  ctx.restore();
-}
-
 function recentAmount(hits: Hit[], time: number, kind: DrumKind, decay: number): number {
   let amount = 0;
   for (let i = hits.length - 1; i >= 0; i--) {
     const age = time - hits[i].time;
     if (age < 0) continue;
     if (age > decay) break;
-    if (hits[i].kind !== kind) continue;
-    amount = Math.max(amount, 1 - age / decay);
+    if (hits[i].kind === kind) amount = Math.max(amount, 1 - age / decay);
   }
   return amount;
 }
 
-function shakeOffset(hits: Hit[], time: number): { x: number; y: number } {
-  let amp = 0;
-  for (let i = hits.length - 1; i >= 0; i--) {
-    const age = time - hits[i].time;
-    if (age < 0) continue;
-    if (age > 0.28) break;
-    const kind = hits[i].kind;
-    if (kind === "kick") amp = Math.max(amp, (1 - age / 0.18) * 8);
-    else if (kind === "eightoh") amp = Math.max(amp, (1 - age / 0.26) * 5);
-    else if (kind === "snare") amp = Math.max(amp, (1 - age / 0.12) * 3.2);
-  }
-  return { x: Math.sin(time * 92) * amp, y: Math.cos(time * 74) * amp * 0.65 };
+function wrap(value: number, period: number): number {
+  const mod = value % period;
+  return mod < 0 ? mod + period : mod;
 }
 
-function drawHud(ctx: CanvasRenderingContext2D, time: number, hits: Hit[], duration: number): void {
-  let score = 0;
-  let combo = 0;
-  let previous = -Infinity;
-  for (const hit of hits) {
-    if (hit.time > time) break;
-    combo = hit.time - previous < 0.55 ? combo + 1 : 1;
-    const base = hit.kind === "hat" ? 25 : hit.kind === "snare" ? 80 : hit.kind === "eightoh" ? 150 : 100;
-    score += base * (1 + Math.floor((combo - 1) / 4));
-    previous = hit.time;
+function shares(markers: Marker[], self: Marker, lane: number): boolean {
+  for (const other of markers) {
+    if (other === self || other.laneB < 0) continue;
+    if (Math.abs(other.road - self.road) >= CLEAR) continue;
+    if (other.laneA === lane || other.laneB === lane) return true;
   }
-  const distance = Math.max(0, Math.floor(time * 23));
-
-  ctx.fillStyle = "rgba(243, 240, 255, 0.92)";
-  ctx.font = "800 18px Syne, sans-serif";
-  ctx.textAlign = "left";
-  ctx.fillText("SIGNAL COURIER", 28, 48);
-  ctx.font = "500 13px Outfit, sans-serif";
-  ctx.fillStyle = "rgba(243, 240, 255, 0.62)";
-  ctx.fillText(`${distance}m`, 28, 70);
-
-  ctx.textAlign = "right";
-  ctx.font = "700 22px Outfit, sans-serif";
-  ctx.fillStyle = combo >= 8 ? "#ffc857" : "#f4f1ff";
-  ctx.fillText(String(score).padStart(6, "0"), VIEW_W - 28, 48);
-  if (combo > 1) {
-    ctx.font = "700 13px Outfit, sans-serif";
-    ctx.fillStyle = "#ffc857";
-    ctx.fillText(`${combo} combo`, VIEW_W - 28, 70);
-  }
-
-  if (duration > 0) {
-    const y = VIEW_H - 28;
-    ctx.fillStyle = "rgba(255,255,255,0.12)";
-    ctx.fillRect(28, y, VIEW_W - 56, 3);
-    ctx.fillStyle = "#f4f1ff";
-    ctx.fillRect(28, y, (VIEW_W - 56) * Math.max(0, Math.min(1, time / duration)), 3);
-  }
-  ctx.textAlign = "left";
+  return false;
 }
 
-function drawSpeedLines(ctx: CanvasRenderingContext2D, time: number, combo: number): void {
-  if (combo < 8) return;
-  ctx.save();
-  ctx.strokeStyle = "rgba(243, 240, 255, 0.16)";
-  ctx.lineWidth = 1.5;
-  for (let i = 0; i < 7; i++) {
-    const y = ((hash(i + 2) * 220 + time * (280 + combo * 8)) % (VIEW_H + 30)) - 15;
-    const x = 40 + hash(i + 9) * (VIEW_W - 80);
-    ctx.globalAlpha = 0.35;
+function assignSlide(marker: Marker, preferred: number, dir: number, markers: Marker[]): void {
+  let laneB = preferred;
+  if (shares(markers, marker, laneB)) {
+    for (let step = 1; step < LANE_COUNT; step++) {
+      const next = (preferred + step * dir + LANE_COUNT * 2) % LANE_COUNT;
+      if (!shares(markers, marker, next)) {
+        laneB = next;
+        break;
+      }
+    }
+  }
+  let laneA = laneB - dir;
+  if (laneA < 0 || laneA >= LANE_COUNT) laneA = laneB + dir;
+  if (laneA < 0 || laneA >= LANE_COUNT || laneA === laneB) laneA = laneB === 0 ? 1 : laneB - 1;
+  if (shares(markers, marker, laneA)) {
+    const flip = laneB + (laneB - laneA);
+    if (flip >= 0 && flip < LANE_COUNT && flip !== laneB && !shares(markers, marker, flip)) laneA = flip;
+  }
+  marker.laneA = laneA;
+  marker.laneB = laneB;
+}
+
+function assignCut(marker: Marker, index: number, markers: Marker[]): void {
+  const laneA = index % 2 === 0 ? 0 : 1;
+  const options = [laneA + 2, laneA + 1, 3, 2, 1, 0];
+  let laneB = laneA + 2;
+  for (const lane of options) {
+    if (lane < 0 || lane >= LANE_COUNT || lane === laneA) continue;
+    if (!shares(markers, marker, lane)) {
+      laneB = lane;
+      break;
+    }
+  }
+  marker.laneA = laneA;
+  marker.laneB = laneB;
+}
+
+function placeMarkers(hits: Hit[]): Marker[] {
+  const markers: Marker[] = hits.map((hit) => ({ hit, road: hit.time * BASE_SPEED, laneA: -1, laneB: -1 }));
+  let hat = 0;
+  let kick = 0;
+  let snare = 0;
+  for (const marker of markers) {
+    if (marker.hit.kind === "hat") assignSlide(marker, hat++ % LANE_COUNT, -1, markers);
+  }
+  for (const marker of markers) {
+    if (marker.hit.kind === "kick") assignSlide(marker, (LANE_COUNT - 1 - (kick++ % LANE_COUNT) + LANE_COUNT) % LANE_COUNT, 1, markers);
+  }
+  for (const marker of markers) {
+    if (marker.hit.kind === "snare") assignCut(marker, snare++, markers);
+  }
+  return markers;
+}
+
+function laneAt(marker: Marker, delta: number): number {
+  const t = clamp((SLIDE - delta) / SLIDE, 0, 1);
+  const s = t * t * (3 - 2 * t);
+  return lerp(marker.laneA, marker.laneB, s);
+}
+
+function markerX(marker: Marker, delta: number): number {
+  return laneCenter(0) + laneAt(marker, delta) * LANE_W;
+}
+
+function halfWidth(kind: DrumKind): number {
+  return kind === "kick" ? (LANE_W - 16) / 2 : 15;
+}
+
+function coversLane(x: number, half: number, lane: number): boolean {
+  const left = ROAD_L + lane * LANE_W;
+  return x + half > left + 6 && x - half < left + LANE_W - 6;
+}
+
+function laneBlocked(markers: Marker[], playerRoad: number, lane: number): boolean {
+  for (const marker of markers) {
+    if (marker.hit.kind !== "kick" && marker.hit.kind !== "snare") continue;
+    const delta = marker.road - playerRoad;
+    if (delta < -28 || delta > 130) continue;
+    if (coversLane(markerX(marker, delta), halfWidth(marker.hit.kind), lane)) return true;
+  }
+  return false;
+}
+
+function openLane(markers: Marker[], playerRoad: number, preferred: number): number {
+  if (!laneBlocked(markers, playerRoad, preferred)) return preferred;
+  let best = preferred;
+  let bestDist = 99;
+  for (let lane = 0; lane < LANE_COUNT; lane++) {
+    if (laneBlocked(markers, playerRoad, lane)) continue;
+    const dist = Math.abs(lane - preferred);
+    if (dist < bestDist) {
+      best = lane;
+      bestDist = dist;
+    }
+  }
+  return best;
+}
+
+function nearestBill(markers: Marker[], playerRoad: number): Marker | undefined {
+  let best: Marker | undefined;
+  let bestDelta = Infinity;
+  for (const marker of markers) {
+    if (marker.hit.kind !== "hat" || collected.has(marker.hit.id)) continue;
+    const delta = marker.road - playerRoad;
+    if (delta < -28 || delta >= bestDelta) continue;
+    best = marker;
+    bestDelta = delta;
+  }
+  return best;
+}
+
+function laneIndexAt(x: number): number {
+  return clamp(Math.round((x - ROAD_L) / LANE_W - 0.5), 0, LANE_COUNT - 1);
+}
+
+function drive(markers: Marker[], playerRoad: number, time: number): number {
+  const here = laneIndexAt(steerX);
+  const bill = nearestBill(markers, playerRoad);
+  let target = laneCenter(here);
+  if (laneBlocked(markers, playerRoad, here)) {
+    target = laneCenter(openLane(markers, playerRoad, here));
+  } else if (bill) {
+    const delta = bill.road - playerRoad;
+    const live = Math.round(laneAt(bill, delta));
+    const billX = markerX(bill, delta);
+    if (!laneBlocked(markers, playerRoad, live) || Math.abs(steerX - billX) < 36) target = billX;
+    else target = laneCenter(openLane(markers, playerRoad, live));
+  }
+  const dt = seenTime < 0 ? 0 : time - seenTime;
+  if (seenTime < 0 || dt < -0.05 || dt > 0.25) steerX = target;
+  else {
+    const budget = STEER_SPEED * Math.min(Math.max(dt, 0), 0.05);
+    steerX += clamp(target - steerX, -budget, budget);
+  }
+  seenTime = time;
+  return steerX;
+}
+
+function syncRun(hits: Hit[], time: number): void {
+  const next = hits.length === 0 ? "" : `${hits[0].id}:${hits.length}:${hits[hits.length - 1].id}`;
+  if (next !== roster) {
+    roster = next;
+    collected.clear();
+    takenAt.clear();
+    seenTime = -1;
+    shakeAmp = 0;
+    lift = 0;
+    return;
+  }
+  if (seenTime < 0 || time >= seenTime) return;
+  for (const [id, at] of takenAt) {
+    if (at > time) {
+      takenAt.delete(id);
+      collected.delete(id);
+    }
+  }
+}
+
+function takeCash(markers: Marker[], playerRoad: number, playerX: number, time: number): void {
+  for (const marker of markers) {
+    if (marker.hit.kind !== "hat" || collected.has(marker.hit.id)) continue;
+    const delta = marker.road - playerRoad;
+    const x = markerX(marker, delta);
+    if (Math.abs(delta) < 52 && Math.abs(playerX - x) < 40) {
+      collected.add(marker.hit.id);
+      takenAt.set(marker.hit.id, time);
+    }
+  }
+}
+
+function drawNight(ctx: CanvasRenderingContext2D): void {
+  const sky = ctx.createLinearGradient(0, 0, 0, VIEW_H);
+  sky.addColorStop(0, "#070b16");
+  sky.addColorStop(1, "#10182a");
+  ctx.fillStyle = sky;
+  ctx.fillRect(0, 0, VIEW_W, VIEW_H);
+}
+
+function drawSidewalk(ctx: CanvasRenderingContext2D, road: number, time: number, glowAmount: number): void {
+  ctx.fillStyle = "#1c263b";
+  ctx.fillRect(18, 108, ROAD_L - 18, 760);
+  ctx.fillRect(ROAD_R, 108, VIEW_W - ROAD_R - 18, 760);
+
+  const tile = 46;
+  const shift = wrap(road, tile);
+  ctx.fillStyle = "rgba(255,255,255,0.04)";
+  for (let y = 108 - tile + shift; y < 870; y += tile) {
+    ctx.fillRect(36, y, ROAD_L - 52, 2);
+    ctx.fillRect(ROAD_R + 12, y, VIEW_W - ROAD_R - 52, 2);
+  }
+
+  const lampSpan = 168;
+  const lampShift = wrap(road, lampSpan);
+  for (let i = -1; i < 7; i++) {
+    const y = 130 + i * lampSpan + lampShift;
+    if (y < 100 || y > 880) continue;
+    const glow = 0.35 + 0.65 * Math.max(glowAmount, 0.25 + 0.2 * Math.sin(time * 3 + i));
+    drawLamp(ctx, 48, y, glow);
+    drawLamp(ctx, 492, y, glow * 0.9);
+    drawBush(ctx, 68, y + 54, i);
+    drawBush(ctx, 472, y + 78, i + 3);
+    if (i % 2 === 0) {
+      ctx.fillStyle = "rgba(120, 170, 230, 0.28)";
+      ctx.fillRect(24, y + 28, 16, 12);
+      ctx.fillRect(500, y + 36, 16, 12);
+    }
+  }
+}
+
+function drawLamp(ctx: CanvasRenderingContext2D, x: number, y: number, glow: number): void {
+  const light = ctx.createRadialGradient(x, y, 2, x, y, 36);
+  light.addColorStop(0, `rgba(255, 214, 140, ${0.35 * glow})`);
+  light.addColorStop(1, "rgba(255, 214, 140, 0)");
+  ctx.fillStyle = light;
+  ctx.beginPath();
+  ctx.arc(x, y, 36, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.fillStyle = "#c8d0de";
+  ctx.fillRect(x - 2, y, 4, 28);
+  ctx.fillStyle = glow > 0.7 ? "#ffe3a8" : "#f0c36a";
+  ctx.beginPath();
+  ctx.arc(x, y, 6, 0, Math.PI * 2);
+  ctx.fill();
+}
+
+function drawBush(ctx: CanvasRenderingContext2D, x: number, y: number, seed: number): void {
+  if (y < 110 || y > 860) return;
+  ctx.fillStyle = seed % 2 === 0 ? "#2f8f62" : "#247a52";
+  ctx.beginPath();
+  ctx.arc(x, y, 9, 0, Math.PI * 2);
+  ctx.arc(x + 7, y + 2, 7, 0, Math.PI * 2);
+  ctx.fill();
+}
+
+function drawRoad(ctx: CanvasRenderingContext2D, road: number): void {
+  ctx.fillStyle = "#12182b";
+  ctx.fillRect(ROAD_L, 108, ROAD_R - ROAD_L, 760);
+
+  ctx.strokeStyle = "rgba(214, 224, 240, 0.85)";
+  ctx.lineWidth = 3;
+  ctx.beginPath();
+  ctx.moveTo(ROAD_L + 2, 112);
+  ctx.lineTo(ROAD_L + 2, 860);
+  ctx.moveTo(ROAD_R - 2, 112);
+  ctx.lineTo(ROAD_R - 2, 860);
+  ctx.stroke();
+
+  const period = 46;
+  const shift = wrap(road, period);
+  ctx.fillStyle = "rgba(232, 238, 248, 0.92)";
+  for (let lane = 1; lane < LANE_COUNT; lane++) {
+    const x = ROAD_L + lane * LANE_W;
+    for (let y = 108 - period + shift; y < 868; y += period) {
+      ctx.fillRect(x - 2, y, 4, 22);
+    }
+  }
+
+  const crossPeriod = 980;
+  const cross = wrap(road, crossPeriod) + 40;
+  if (cross > 100 && cross < 860) {
+    ctx.fillStyle = "rgba(244, 247, 252, 0.88)";
+    for (let i = 0; i < 10; i++) {
+      ctx.fillRect(ROAD_L + 10 + i * 36, cross, 18, 8);
+    }
+  }
+
+  for (let lane = 0; lane < LANE_COUNT; lane++) {
+    ctx.fillStyle = lane === BOOST_LANE ? KIND_COLOR.eightoh : "rgba(232, 238, 248, 0.4)";
+    ctx.fillRect(ROAD_L + lane * LANE_W + 10, 114, LANE_W - 20, 4);
+  }
+}
+
+function drawBoost(ctx: CanvasRenderingContext2D, road: number, amount: number): void {
+  const x0 = ROAD_L + BOOST_LANE * LANE_W;
+  ctx.fillStyle = hexAlpha(KIND_COLOR.eightoh, 0.04 + amount * 0.34);
+  ctx.fillRect(x0 + 8, 116, LANE_W - 16, 744);
+  if (amount < 0.08) return;
+  const period = 58;
+  const shift = wrap(road, period);
+  ctx.fillStyle = hexAlpha("#f4e9ff", 0.15 + amount * 0.6);
+  const mid = x0 + LANE_W / 2;
+  for (let y = 120 - period + shift; y < 860; y += period) {
     ctx.beginPath();
-    ctx.moveTo(x, y);
-    ctx.lineTo(x + 26 + (combo % 5) * 4, y + 18);
-    ctx.stroke();
+    ctx.moveTo(mid, y);
+    ctx.lineTo(mid - 16, y + 16);
+    ctx.lineTo(mid + 16, y + 16);
+    ctx.closePath();
+    ctx.fill();
   }
+}
+
+function round(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  width: number,
+  height: number,
+  radius: number,
+): void {
+  ctx.beginPath();
+  ctx.roundRect(x, y, width, height, radius);
+}
+
+function drawCar(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  color: string,
+  length: number,
+  flash: number,
+): void {
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.fillStyle = "rgba(0,0,0,0.35)";
+  ctx.beginPath();
+  ctx.ellipse(0, length * 0.15, 16, 8, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.fillStyle = flash > 0.4 ? "#f7fbff" : color;
+  round(ctx, -15, -length / 2, 30, length, 6);
+  ctx.fill();
+
+  ctx.fillStyle = "#e7eef8";
+  round(ctx, -11, -length * 0.18, 22, length * 0.38, 4);
+  ctx.fill();
+  ctx.fillStyle = "#243044";
+  ctx.fillRect(-9, -length / 2 + 7, 18, 7);
+  ctx.fillRect(-9, length * 0.08, 18, 6);
+
+  ctx.fillStyle = "#fff4d2";
+  ctx.fillRect(-12, -length / 2, 6, 4);
+  ctx.fillRect(6, -length / 2, 6, 4);
+  ctx.fillStyle = "#ff5d6e";
+  ctx.fillRect(-12, length / 2 - 5, 6, 4);
+  ctx.fillRect(6, length / 2 - 5, 6, 4);
   ctx.restore();
 }
 
-function comboAt(hits: Hit[], time: number): number {
-  let combo = 0;
-  let previous = -Infinity;
-  for (const hit of hits) {
-    if (hit.time > time) break;
-    combo = hit.time - previous < 0.55 ? combo + 1 : 1;
-    previous = hit.time;
+function drawBarricade(ctx: CanvasRenderingContext2D, x: number, y: number, flash: number): void {
+  const length = 78;
+  const width = LANE_W - 16;
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.fillStyle = "rgba(0,0,0,0.38)";
+  ctx.beginPath();
+  ctx.ellipse(4, 10, width * 0.4, 9, 0, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.fillStyle = flash > 0.4 ? "#fff1e4" : "#6e221c";
+  round(ctx, -width / 2, -length / 2, width, length, 5);
+  ctx.fill();
+  ctx.fillStyle = flash > 0.4 ? "#fff" : "#ff5a3c";
+  round(ctx, -width / 2 + 5, -length / 2 + 6, width - 10, 18, 3);
+  ctx.fill();
+  ctx.fillStyle = "#f6f1e4";
+  for (let i = 0; i < 3; i++) ctx.fillRect(-width / 2 + 7, -4 + i * 14, width - 14, 5);
+  ctx.fillStyle = "#ffd36a";
+  ctx.fillRect(-width / 2 + 6, length / 2 - 10, 8, 5);
+  ctx.fillRect(width / 2 - 14, length / 2 - 10, 8, 5);
+  ctx.restore();
+}
+
+function drawSparks(ctx: CanvasRenderingContext2D, x: number, y: number): void {
+  ctx.fillStyle = "#fff6ea";
+  for (let i = 0; i < 6; i++) {
+    const angle = (i / 6) * Math.PI * 2;
+    ctx.fillRect(x + Math.cos(angle) * 22 - 1.5, y + Math.sin(angle) * 16 - 1.5, 3, 3);
   }
-  return combo;
+}
+
+function drawBill(ctx: CanvasRenderingContext2D, x: number, y: number, time: number, taken: number | undefined): void {
+  let alpha = 1;
+  let rise = 0;
+  let scale = 1;
+  if (taken !== undefined && time >= taken) {
+    const age = time - taken;
+    if (age > 0.32) return;
+    const t = age / 0.32;
+    alpha = 1 - t;
+    rise = t * 36;
+    scale = 1 + t * 0.55;
+  }
+  ctx.save();
+  ctx.translate(x, y - rise);
+  ctx.rotate(Math.sin(x * 0.07) * 0.18);
+  ctx.scale(scale, scale);
+  ctx.globalAlpha = alpha;
+  ctx.fillStyle = "#147a62";
+  round(ctx, -15, -9, 30, 18, 3);
+  ctx.fill();
+  ctx.strokeStyle = "#d8fff2";
+  ctx.lineWidth = 1.5;
+  ctx.stroke();
+  ctx.fillStyle = "#f3fff9";
+  ctx.beginPath();
+  ctx.arc(0, 0, 4.5, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.restore();
+}
+
+function drawHeadlights(ctx: CanvasRenderingContext2D, x: number, y: number, intensity: number): void {
+  const beam = ctx.createLinearGradient(x, y - 40, x, y - 280);
+  beam.addColorStop(0, `rgba(255, 236, 170, ${0.55 + intensity * 0.4})`);
+  beam.addColorStop(0.35, "rgba(255, 226, 150, 0.22)");
+  beam.addColorStop(1, "rgba(255, 226, 150, 0)");
+  ctx.fillStyle = beam;
+  ctx.beginPath();
+  ctx.moveTo(x - 16, y - 36);
+  ctx.lineTo(x + 16, y - 36);
+  ctx.lineTo(x + 48, y - 230);
+  ctx.lineTo(x - 48, y - 230);
+  ctx.closePath();
+  ctx.fill();
+}
+
+function touching(marker: Marker, delta: number, playerX: number): boolean {
+  const x = markerX(marker, delta);
+  const vert = marker.hit.kind === "kick" ? 68 : 52;
+  return Math.abs(playerX - x) < 15 + halfWidth(marker.hit.kind) && Math.abs(delta) < vert;
+}
+
+function anyContact(markers: Marker[], playerRoad: number, playerX: number): boolean {
+  for (const marker of markers) {
+    if (marker.hit.kind !== "kick" && marker.hit.kind !== "snare") continue;
+    if (touching(marker, marker.road - playerRoad, playerX)) return true;
+  }
+  return false;
+}
+
+function drawObstacles(ctx: CanvasRenderingContext2D, markers: Marker[], playerRoad: number, playerX: number): void {
+  for (const marker of markers) {
+    if (marker.hit.kind !== "kick" && marker.hit.kind !== "snare") continue;
+    const delta = marker.road - playerRoad;
+    const y = PLAYER_Y - delta;
+    if (y < 90 || y > 900) continue;
+    const x = markerX(marker, delta);
+    const contact = touching(marker, delta, playerX);
+    const reachX = 15 + halfWidth(marker.hit.kind);
+    const reachY = marker.hit.kind === "kick" ? 68 : 52;
+    const strength = contact
+      ? clamp(Math.min(reachX - Math.abs(playerX - x), reachY - Math.abs(delta)) / 24, 0, 1)
+      : 0;
+    const dir = x <= playerX ? -1 : 1;
+    const drawnX = x + dir * strength * 22;
+    if (marker.hit.kind === "kick") drawBarricade(ctx, drawnX, y, strength);
+    else drawCar(ctx, drawnX, y, KIND_COLOR.snare, 48, strength);
+    if (strength > 0.2) drawSparks(ctx, drawnX, y);
+  }
+}
+
+function drawMoney(ctx: CanvasRenderingContext2D, markers: Marker[], playerRoad: number, time: number): void {
+  for (const marker of markers) {
+    if (marker.hit.kind !== "hat") continue;
+    const taken = takenAt.get(marker.hit.id);
+    const delta = marker.road - playerRoad;
+    const y = PLAYER_Y - delta;
+    if ((taken === undefined || time < taken) && (y < 120 || y > 860)) continue;
+    if (taken !== undefined && time >= taken && (y < 40 || y > 920)) continue;
+    drawBill(ctx, markerX(marker, delta), y, time, taken);
+  }
+}
+
+function drawPlayer(ctx: CanvasRenderingContext2D, x: number, boosting: boolean, ramming: boolean): void {
+  drawCar(ctx, x, PLAYER_Y, ramming ? "#f7fbff" : boosting ? "#efe6ff" : "#d5deea", 58, ramming ? 1 : 0);
+  ctx.fillStyle = boosting ? "#e4ccff" : "#9fd0ff";
+  ctx.fillRect(x - 14, PLAYER_Y - 22, 28, 8);
+  if (lift < 0.08) return;
+  ctx.strokeStyle = hexAlpha(KIND_COLOR.eightoh, 0.35 + lift * 0.6);
+  ctx.lineWidth = 3;
+  ctx.beginPath();
+  ctx.moveTo(x - 10, PLAYER_Y + 34);
+  ctx.lineTo(x - 10, PLAYER_Y + 34 + 28 * lift);
+  ctx.moveTo(x + 10, PLAYER_Y + 34);
+  ctx.lineTo(x + 10, PLAYER_Y + 40 + 28 * lift);
+  ctx.stroke();
+}
+
+function drawWaveform(ctx: CanvasRenderingContext2D, hits: Hit[], time: number, showTitle: boolean): void {
+  ctx.fillStyle = "rgba(8, 12, 24, 0.92)";
+  ctx.fillRect(36, 28, VIEW_W - 72, 64);
+  ctx.strokeStyle = "rgba(255,255,255,0.35)";
+  ctx.lineWidth = 2;
+  ctx.strokeRect(36.5, 28.5, VIEW_W - 73, 63);
+
+  const window = 2.4;
+  for (const hit of hits) {
+    const delta = hit.time - time;
+    if (delta < -window || delta > window) continue;
+    const x = VIEW_W / 2 + (delta / window) * ((VIEW_W - 120) / 2);
+    const height = hit.kind === "hat" ? 10 : hit.kind === "snare" ? 18 : hit.kind === "eightoh" ? 26 : 22;
+    ctx.fillStyle = KIND_COLOR[hit.kind];
+    ctx.globalAlpha = 0.9;
+    ctx.fillRect(x, 60 - height / 2, hit.kind === "hat" ? 2 : 3, height);
+  }
+  ctx.globalAlpha = 1;
+  ctx.strokeStyle = "rgba(255,255,255,0.9)";
+  ctx.beginPath();
+  ctx.moveTo(VIEW_W / 2, 34);
+  ctx.lineTo(VIEW_W / 2, 84);
+  ctx.stroke();
+
+  if (!showTitle) return;
+  ctx.fillStyle = "rgba(8, 12, 24, 0.78)";
+  ctx.fillRect(VIEW_W / 2 - 78, 44, 156, 28);
+  ctx.fillStyle = "#f4f7fb";
+  ctx.font = "800 16px Syne, sans-serif";
+  ctx.textAlign = "center";
+  ctx.fillText("NIGHT RUN", VIEW_W / 2, 64);
+}
+
+function drawCash(ctx: CanvasRenderingContext2D, count: number): void {
+  const x = 392;
+  const y = 40;
+  ctx.fillStyle = "rgba(8, 28, 24, 0.92)";
+  round(ctx, x, y, 92, 32, 8);
+  ctx.fill();
+  ctx.fillStyle = "#147a62";
+  round(ctx, x + 8, y + 8, 18, 12, 2);
+  ctx.fill();
+  ctx.strokeStyle = "#d8fff2";
+  ctx.lineWidth = 1;
+  ctx.stroke();
+  ctx.fillStyle = "#f3fff9";
+  ctx.font = "700 16px Outfit, sans-serif";
+  ctx.textAlign = "right";
+  ctx.fillText(String(count), x + 82, y + 22);
+  ctx.textAlign = "left";
+}
+
+function drawKey(ctx: CanvasRenderingContext2D, hits: Hit[], time: number): void {
+  const width = 108;
+  const gap = 8;
+  const total = KIND_ORDER.length * width + (KIND_ORDER.length - 1) * gap;
+  let x = (VIEW_W - total) / 2;
+  for (const kind of KIND_ORDER) {
+    const amount = recentAmount(hits, time, kind, 0.18);
+    ctx.fillStyle = hexAlpha(KIND_COLOR[kind], 0.28 + amount * 0.72);
+    ctx.fillRect(x, 888, width, 42);
+    ctx.strokeStyle = KIND_COLOR[kind];
+    ctx.lineWidth = 3;
+    ctx.strokeRect(x + 1.5, 889.5, width - 3, 39);
+    ctx.fillStyle = "#f7fbff";
+    ctx.font = "700 16px Outfit, sans-serif";
+    ctx.textAlign = "center";
+    const label = kind === "eightoh" ? "808" : kind === "hat" ? "HATS" : kind.toUpperCase();
+    ctx.letterSpacing = kind === "eightoh" ? "0.12em" : "0px";
+    ctx.fillText(label, x + width / 2, 915);
+    ctx.letterSpacing = "0px";
+    x += width + gap;
+  }
+  ctx.textAlign = "left";
+}
+
+function drawProgress(ctx: CanvasRenderingContext2D, time: number, duration: number): void {
+  if (duration <= 0) return;
+  const width = (VIEW_W - 72) * clamp(time / duration, 0, 1);
+  ctx.fillStyle = "rgba(255,255,255,0.16)";
+  ctx.fillRect(36, 872, VIEW_W - 72, 3);
+  ctx.fillStyle = "#f4f7fb";
+  ctx.fillRect(36, 872, width, 3);
 }
 
 export function renderFrame(
@@ -369,75 +640,41 @@ export function renderFrame(
   hits: Hit[],
   options: RenderOptions,
 ): void {
-  drawBackground(ctx, time);
-  const shake = shakeOffset(hits, time);
-  const combo = options.showHud ? comboAt(hits, time) : 0;
+  syncRun(hits, time);
+  const dt = seenTime < 0 ? 0 : time - seenTime;
+  const hat = recentAmount(hits, time, "hat", 0.16);
+  const eightoh = recentAmount(hits, time, "eightoh", 0.85);
+  const markers = placeMarkers(hits);
+  const playerRoad = time * BASE_SPEED;
+  const playerX = drive(markers, playerRoad, time);
+  takeCash(markers, playerRoad, playerX, time);
+  const contact = anyContact(markers, playerRoad, playerX);
+  const align = clamp(1 - Math.abs(playerX - laneCenter(BOOST_LANE)) / 40, 0, 1);
+  const ease = 1 - Math.exp(-Math.min(Math.max(dt, 0), 0.05) * 10);
+  lift += (align * eightoh - lift) * (dt === 0 ? 1 : ease);
+  shakeAmp += ((contact ? 5 : 0) - shakeAmp) * (dt === 0 ? 1 : ease);
 
+  drawNight(ctx);
   ctx.save();
-  ctx.translate(shake.x, shake.y);
-  drawSpeedLines(ctx, time, combo);
+  ctx.translate(Math.sin(time * 28) * shakeAmp, Math.cos(time * 22) * shakeAmp * 0.4);
 
-  const courierTime = time;
-  const flashKind = latestKind(hits, time, 0.22);
-  const flashColor = flashKind ? KIND_COLOR[flashKind] : "#8f86e8";
-  const flash = flashKind ? recentAmount(hits, time, flashKind, 0.22) : 0;
-  const snare = recentAmount(hits, time, "snare", 0.16);
-
-  const upcoming: { hit: Hit; x: number; y: number; scale: number }[] = [];
-  const impacts: { hit: Hit; x: number; y: number; age: number }[] = [];
-  const start = lowerBound(hits, time - 0.65);
-  for (let i = start; i < hits.length; i++) {
-    const hit = hits[i];
-    if (hit.time > time + 0.55) break;
-    const pose = approachOf(hit, time);
-    if (!pose) continue;
-    if (time < hit.time) upcoming.push({ hit, x: pose.x, y: pose.y, scale: pose.scale });
-    else impacts.push({ hit, x: pose.x, y: pose.y, age: time - hit.time });
-  }
-
-  for (const item of upcoming) {
-    drawShard(ctx, item.hit, item.x, item.y, item.scale, time);
-    const windup = item.hit.time - time;
-    const wind = item.hit.kind === "hat" ? 0.07 : 0.12;
-    if (windup < wind && item.hit.kind !== "eightoh") {
-      drawBolt(
-        ctx,
-        COURIER_X,
-        courierY(courierTime) - 20,
-        item.x,
-        item.y,
-        KIND_COLOR[item.hit.kind],
-        item.hit.kind === "kick" ? 3.5 : 1.6,
-        1 - windup / wind,
-      );
-    }
-  }
-
-  drawCourier(ctx, courierTime, flashColor, flash, snare);
-
-  for (const item of impacts) drawBurst(ctx, item.hit, item.x, item.y, item.age);
-
-  if (flash > 0 && flashKind) {
-    ctx.fillStyle = hexAlpha(KIND_COLOR[flashKind], flash * 0.13);
-    ctx.fillRect(-20, -20, VIEW_W + 40, VIEW_H + 40);
+  drawSidewalk(ctx, playerRoad, time, Math.max(hat, eightoh));
+  drawRoad(ctx, playerRoad);
+  drawBoost(ctx, playerRoad, eightoh);
+  drawHeadlights(ctx, playerX, PLAYER_Y, contact ? 1 : 0.25 + lift * 0.6);
+  drawObstacles(ctx, markers, playerRoad, playerX);
+  drawMoney(ctx, markers, playerRoad, time);
+  drawPlayer(ctx, playerX, lift > 0.22, contact);
+  if (contact) {
+    ctx.fillStyle = "rgba(255, 246, 234, 0.16)";
+    ctx.fillRect(0, 0, VIEW_W, VIEW_H);
   }
   ctx.restore();
 
-  const vignette = ctx.createRadialGradient(COURIER_X, 520, 180, COURIER_X, 520, 620);
-  vignette.addColorStop(0, "rgba(0,0,0,0)");
-  vignette.addColorStop(1, "rgba(0,0,0,0.48)");
-  ctx.fillStyle = vignette;
-  ctx.fillRect(0, 0, VIEW_W, VIEW_H);
-
-  if (options.showHud) drawHud(ctx, time, hits, options.duration);
-}
-
-function latestKind(hits: Hit[], time: number, windowSec: number): DrumKind | null {
-  for (let i = hits.length - 1; i >= 0; i--) {
-    const age = time - hits[i].time;
-    if (age < 0) continue;
-    if (age > windowSec) return null;
-    return hits[i].kind;
+  drawWaveform(ctx, hits, time, true);
+  if (options.showHud) {
+    drawCash(ctx, collected.size);
+    drawProgress(ctx, time, options.duration);
   }
-  return null;
+  drawKey(ctx, hits, time);
 }

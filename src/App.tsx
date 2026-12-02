@@ -477,7 +477,7 @@ export function App() {
       progress,
     };
   } else if (!hasTrack) {
-    overlay = { title: "Drop a beat", detail: "Kicks, snares, and hats drive the run." };
+    overlay = { title: "Drop a beat", detail: "Hats are cash that drifts across the lanes. Kicks are barricades." };
   }
 
   return (
@@ -515,7 +515,7 @@ export function App() {
             <span className="mark" aria-hidden="true" />
             <div>
               <h1>Downbeat</h1>
-              <p className="tag">Drop a beat. Drum hits drive Signal Courier.</p>
+              <p className="tag">Drop a beat. Cash and barricades drift across the lanes.</p>
             </div>
           </div>
           <p className="private">{separatorLabel}</p>

@@ -1,0 +1,24 @@
+---
+description: Keep the Downbeat project doc in sync with the code
+alwaysApply: true
+---
+
+# Project documentation
+
+`docs/PROJECT.md` is the handoff for this repo. Read it before changing behavior.
+
+When a change affects how the app runs, how audio is loaded or separated, how hits are detected, how Night Run drives, or which file owns a responsibility, update `docs/PROJECT.md` in the same change. Match the doc to the code. Do not leave a "later" note instead of editing it.
+
+Update the doc for:
+
+- New or removed scripts, ports, env vars, or setup steps
+- A new scene, a change to lanes, spacing, steering, or ramming
+- Detector thresholds, bands, or the stem-vs-mix split
+- A new module that another agent would otherwise have to discover
+
+Leave the doc alone for a comment, a rename inside a function, or a style tweak that does not change behavior.
+
+```markdown
+<!-- After changing server/drums.py device fallback, also change the
+     Separator section of docs/PROJECT.md in this same edit. -->
+```

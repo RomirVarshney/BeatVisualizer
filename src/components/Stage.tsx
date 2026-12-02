@@ -66,7 +66,7 @@ export function Stage({ hits, hasTrack, duration, getTime, overlay }: StageProps
 
   return (
     <div className="phone">
-      <canvas ref={canvasRef} role="img" aria-label="Signal Courier, a beat-driven run" />
+      <canvas ref={canvasRef} role="img" aria-label="Night Run, a four-lane night drive. Hat cash and kick barricades drift across the lanes, snares cut across, and the 808 lane gives a push." />
       {overlay && (
         <div className="overlay">
           <div>
