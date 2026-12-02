@@ -26,6 +26,7 @@ First separator launch downloads htdemucs (~80MB) into the PyTorch cache and war
 ## Layout
 
 ```
+README.md                   what the visualizer is and how to run it
 src/App.tsx                 transport, file load, hit editor, separator status
 src/components/Stage.tsx    540×960 canvas, rAF, calls renderFrame
 src/components/Timeline.tsx waveform of the full mix, hit markers
